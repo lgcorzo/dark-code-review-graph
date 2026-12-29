@@ -17,10 +17,15 @@ from pathlib import Path
 from typing import Any
 
 from .constants import GIT_TIMEOUT as _GIT_TIMEOUT
-from .constants import SECURITY_KEYWORDS as _SECURITY_KEYWORDS
 from .constants import env_float, env_int
 from .errors import ChangeDiscoveryError
-from .flows import _trace_single_flow, detect_entry_points, get_affected_flows
+from .flows import (
+    _trace_single_flow,
+    detect_entry_points,
+    get_affected_flows,
+    is_security_sensitive,
+)
+from .git_runner import run_git
 from .graph import (
     GraphEdge,
     GraphNode,
@@ -105,6 +110,11 @@ _SAFE_GIT_REF = re.compile(r"^[A-Za-z0-9_.~^/@{}\-]+$")
 _SAFE_SVN_REV = re.compile(r"^r?\d+(:r?\d+|:HEAD|:BASE|:COMMITTED)?$", re.IGNORECASE)
 
 
+def _is_safe_git_ref(ref: str) -> bool:
+    """True for a ref git can only read as a revision, never as an option."""
+    return bool(ref) and not ref.startswith("-") and _SAFE_GIT_REF.fullmatch(ref) is not None
+
+
 # ---------------------------------------------------------------------------
 # 1. parse_git_diff_ranges / parse_svn_diff_ranges
 # ---------------------------------------------------------------------------
@@ -129,6 +139,20 @@ def _vcs_unavailable(tool: str, exc: BaseException) -> ChangeDiscoveryError:
     )
 
 
+#: Options for the ``git diff`` whose text :func:`_parse_unified_diff` reads.
+#: The user's git config can change that text, and options win over config:
+#: ``color.ui=always`` puts color codes in the headers, ``diff.noprefix`` and
+#: ``diff.mnemonicPrefix`` change the ``a/`` and ``b/`` before each path, and
+#: ``diff.interHunkContext`` joins hunks, unchanged lines between them included.
+_PLAIN_DIFF_OPTIONS = (
+    "--unified=0",
+    "--inter-hunk-context=0",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+)
+
+
 def parse_git_diff_ranges(
     repo_root: str,
     base: str = "HEAD~1",
@@ -136,6 +160,9 @@ def parse_git_diff_ranges(
     require_vcs: bool = False,
 ) -> dict[str, list[tuple[int, int]]]:
     """Run ``git diff --unified=0`` and extract changed line ranges per file.
+
+    ``_PLAIN_DIFF_OPTIONS`` keeps the user's git config from changing the
+    text this reads.
 
     Args:
         repo_root: Absolute path to the repository root.
@@ -149,14 +176,13 @@ def parse_git_diff_ranges(
         Mapping of file paths to lists of ``(start_line, end_line)`` tuples.
         Returns an empty dict on error.
     """
-    if not _SAFE_GIT_REF.match(base):
-        logger.warning("Invalid git ref rejected: %s", base)
+    if not _is_safe_git_ref(base):
+        logger.warning("Invalid git ref rejected: %r", base)
         return {}
     try:
-        result = subprocess.run(
-            ["git", "diff", "--unified=0", base, "--"],
+        result = run_git(
+            ["diff", *_PLAIN_DIFF_OPTIONS, base, "--"],
             capture_output=True,
-            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -193,12 +219,11 @@ def _untracked_among(repo_root: str, rel_paths: list[str]) -> set[str]:
     for start in range(0, len(rel_paths), _LS_FILES_CHUNK):
         chunk = rel_paths[start:start + _LS_FILES_CHUNK]
         try:
-            result = subprocess.run(
-                ["git", "--literal-pathspecs", "ls-files", "-z", "--", *chunk],
+            result = run_git(
+                ["--literal-pathspecs", "ls-files", "-z", "--", *chunk],
                 capture_output=True,
                 cwd=repo_root,
                 timeout=_GIT_TIMEOUT,
-                stdin=subprocess.DEVNULL,
             )
         except (OSError, subprocess.SubprocessError):
             logger.debug("git ls-files failed while looking for new files", exc_info=True)
@@ -606,10 +631,9 @@ def _churn_cache_key(repo_root: str, window_days: int) -> tuple[str, str, int] |
     unavailable rather than retrying it on every subsequent call.
     """
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"],
+        result = run_git(
+            ["rev-parse", "--verify", "HEAD"],
             capture_output=True,
-            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -710,9 +734,8 @@ def compute_file_churn_with_status(
         return dict(cached), CHURN_OK
 
     try:
-        result = subprocess.run(
+        result = run_git(
             [
-                "git",
                 "-c",
                 "core.quotepath=off",
                 "log",
@@ -725,7 +748,6 @@ def compute_file_churn_with_status(
                 "--",
             ],
             capture_output=True,
-            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -875,13 +897,12 @@ def _old_side_nodes(
     with the stored ones even across a rename. None means "unknown": git
     could not produce the old file, or the parser does not read its language.
     """
-    if not _SAFE_GIT_REF.match(base):
+    if not _is_safe_git_ref(base):
         return None
     try:
-        shown = subprocess.run(
-            ["git", "show", f"{base}:{old_path}"],
+        shown = run_git(
+            ["show", f"{base}:{old_path}"],
             capture_output=True,
-            stdin=subprocess.DEVNULL,
             cwd=repo_root,
             timeout=_GIT_TIMEOUT,
         )
@@ -1284,7 +1305,8 @@ def compute_risk_score(
       - Community crossing: 0.05 per caller from a different community, capped at 0.15
       - Test coverage: 0.30 (untested) scaling down to 0.05 (5+ TESTED_BY edges);
         none for a lifecycle method in test code, which has no coverage to lack
-      - Security sensitivity: 0.20 if name matches security keywords
+      - Security sensitivity: 0.20 if the name, or the path inside the
+        repository, matches security keywords
       - Caller count: callers / 20, capped at 0.10
       - Change frequency (opt-in): commits touching the file / 10, capped
         at 0.15
@@ -1433,9 +1455,7 @@ def _risk_signals_from(
         }
 
     # --- Security sensitivity ---
-    name_lower = node.name.lower()
-    qn_lower = node.qualified_name.lower()
-    sensitive = any(kw in name_lower or kw in qn_lower for kw in _SECURITY_KEYWORDS)
+    sensitive = is_security_sensitive(node, store.get_repo_root())
     signals["security"] = {"score": 0.20 if sensitive else 0.0, "count": int(sensitive)}
 
     # --- Caller count (cap 0.10) ---
@@ -1735,9 +1755,11 @@ def analyze_changes(
     # withheld from the payload.
     test_gaps: list[dict[str, Any]] = []
     indirect_gaps: list[dict[str, Any]] = []
+    has_php_test_gap = False
     for node in gap_candidates:
         if node.qualified_name in directly_tested:
             continue
+        has_php_test_gap |= node.language == "php"
         entry: dict[str, Any] = {
             "name": _sanitize_name(node.name),
             "qualified_name": _sanitize_name(node.qualified_name),
@@ -1824,16 +1846,14 @@ def analyze_changes(
             "  - Reached only through a caller: "
             f"{', '.join(_gap_names(indirect_gaps))}"
         )
-    if any(
-        node.language == "php" and node.qualified_name not in directly_tested
-        for node in gap_candidates
-    ):
-        # A Laravel test reaches code through the container or an HTTP call,
-        # and the graph traces neither, so a PHP gap is a guess (#850, #851).
+    if has_php_test_gap:
+        # A Laravel test reaches code through container bindings, injected
+        # services or an HTTP call, which the graph does not trace, so a PHP
+        # gap is a guess (#850, #851). ``app(X::class)`` itself is traced.
         summary_parts.append(
-            "  - PHP gaps are a guess: tests that reach code through the "
-            "container or an HTTP call are not traced (tests_for names "
-            "likely ones)"
+            "  - PHP gaps are a guess: tests that reach code through a "
+            "container binding, an injected service or an HTTP call are not "
+            "traced (tests_for names likely ones)"
         )
     if funcs_truncated:
         summary_parts.append(
@@ -1888,6 +1908,7 @@ def analyze_changes(
         "test_gaps_total": len(test_gaps),
         "test_gaps_uncovered": uncovered_count,
         "test_gaps_indirect": indirect_count,
+        "test_gaps_php_uncertain": has_php_test_gap,
         # Symbols the diff deleted outright, each with what still uses it.
         # They are not in ``changed_functions``: nothing of them is left to
         # score, and the code around the hole did not change.

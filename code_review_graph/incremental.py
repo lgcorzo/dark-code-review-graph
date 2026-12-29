@@ -7,26 +7,50 @@ and updates the graph accordingly. Also supports CLI invocation for hooks.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import fnmatch
 import hashlib
 import json
 import logging
+import multiprocessing
 import os
 import re
+import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
 import uuid
-from collections import deque
+from collections import Counter, deque
+from contextlib import closing
 from functools import partial
+from itertools import islice
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Callable, Iterable, NamedTuple, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    NamedTuple,
+    Optional,
+)
 
 from . import install_plan
 from .build_state import advance_to_postprocess_pending
+from .build_summary import (
+    IGNORE_FILE_NAME,
+    ParseProfile,
+    count_no_parser,
+    parse_clock,
+    small_graph_size,
+    summarize,
+)
 from .constants import GIT_TIMEOUT as _GIT_TIMEOUT
 from .constants import (
     discovery_timeout,
@@ -37,6 +61,7 @@ from .constants import (
 )
 from .csharp_resolver import restore_csharp_references
 from .errors import ChangeDiscoveryError, GraphRootMismatchError, GraphStoreError
+from .git_runner import run_git
 from .graph import GraphStore
 from .locking import WriteLock, write_lock_path
 
@@ -68,6 +93,12 @@ _MAX_PARSE_WORKERS = env_int("CRG_PARSE_WORKERS", min(os.cpu_count() or 4, 8))
 # redirected CLI builds also have non-TTY stdin, but do not share the MCP
 # transport's file-descriptor lifetime problem.
 _MCP_STDIO_ACTIVE = False
+
+# Set only while the in-process FastMCP server is using the HTTP transport. Its
+# requests run on other threads, so a build there must not change the working
+# folder or environment of the whole process, which a process pool does (see
+# ``_pool_workers_start_outside_repo``). It parses with threads instead.
+_MCP_HTTP_ACTIVE = False
 
 # Each process-pool worker runs this module in its own process, while each
 # thread-pool worker needs isolated parser state.  A thread-local cache covers
@@ -120,12 +151,14 @@ def _select_executor_kind() -> str:
     Defaults to ``process`` (the original behavior, fastest on Linux/macOS).
     Auto-switches to ``thread`` for an active MCP stdio server on every
     platform, where ``ProcessPoolExecutor`` workers can inherit the transport
-    pipe/socket and prevent EOF shutdown. The older Windows non-TTY fallback
-    remains for direct integrations that predate the explicit transport flag
-    (issues #46, #136, PR #615). On Windows, stdin redirected from the
-    ``NUL`` device counts as non-interactive even though ``isatty()`` is
-    True for it, because a caller that kills such a run leaves its pool
-    workers behind as orphans.
+    pipe/socket and prevent EOF shutdown, and for an MCP HTTP server, whose
+    other requests must not see the working folder change while a process
+    pool runs (see ``_pool_workers_start_outside_repo``). The older Windows
+    non-TTY fallback remains for direct integrations that predate the
+    explicit transport flag (issues #46, #136, PR #615). On Windows, stdin
+    redirected from the ``NUL`` device counts as non-interactive even though
+    ``isatty()`` is True for it, because a caller that kills such a run
+    leaves its pool workers behind as orphans.
 
     Override explicitly with ``CRG_PARSE_EXECUTOR={process,thread}``.
 
@@ -137,18 +170,168 @@ def _select_executor_kind() -> str:
     explicit = os.environ.get("CRG_PARSE_EXECUTOR", "").strip().lower()
     if explicit in ("process", "thread"):
         return explicit
-    if _MCP_STDIO_ACTIVE:
+    if _MCP_STDIO_ACTIVE or _MCP_HTTP_ACTIVE:
         return "thread"
     if sys.platform == "win32" and not _stdin_is_interactive():
         return "thread"
     return "process"
 
 
-def _make_executor(max_workers: int):
-    """Construct the parallel-parse executor selected by [_select_executor_kind]."""
+# The working folder and PYTHONSAFEPATH are process-wide; one pool at a time.
+_POOL_START_LOCK = threading.Lock()
+
+
+def _new_interpreters_read_safe_path() -> bool:
+    """Whether the Pythons multiprocessing starts leave their working folder off ``sys.path``.
+
+    They do when ``PYTHONSAFEPATH`` is set, unless this process ignores the
+    environment (``-E``); with ``-P`` or ``-I`` they are started with that flag.
+    """
+    return bool(sys.flags.safe_path) or not sys.flags.ignore_environment
+
+
+def _interpreter_folder() -> str | None:
+    """Return the running Python's own folder, which the parsed repository is not."""
+    for candidate in (
+        sys.prefix,
+        sys.base_prefix,
+        os.path.dirname(os.path.abspath(sys.executable)),
+    ):
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+@contextlib.contextmanager
+def _working_folder_outside_repo() -> Iterator[bool]:
+    """Work from a folder the repository is not, then go back; yield whether that worked.
+
+    A new empty folder only this user can write to (a shared temporary folder
+    would not do: anyone could add modules there). When none can be made, as
+    on a read-only or full disk, the running Python's own folder.
+    """
+    try:
+        private_dir: str | None = tempfile.mkdtemp(prefix="crg-parse-")
+    except OSError as exc:
+        logger.debug("No private folder to start workers in (%s)", exc)
+        private_dir = None
+    try:
+        previous_cwd: str | None = os.getcwd()
+    except OSError:
+        previous_cwd = None
+    moved = False
+    try:
+        for folder in (private_dir, _interpreter_folder()):
+            if folder is None:
+                continue
+            try:
+                os.chdir(folder)
+            except OSError as exc:
+                logger.debug("Could not work from %s: %s", folder, exc)
+                continue
+            moved = True
+            break
+        yield moved
+    finally:
+        if moved and previous_cwd is not None:
+            try:
+                os.chdir(previous_cwd)
+            except OSError as exc:
+                logger.warning(
+                    "Could not return to %s after parsing: %s", previous_cwd, exc,
+                )
+        if private_dir is not None:
+            shutil.rmtree(private_dir, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _pool_workers_start_outside_repo(start_method: str) -> Iterator[bool]:
+    """Keep the interpreters a process pool starts from importing the repository's modules.
+
+    Spawn and forkserver workers, and the helper processes multiprocessing
+    starts with them, run ``python -c ...`` in this process's working folder,
+    which is usually the repository being parsed. ``-c`` puts that folder first
+    on ``sys.path``, so a ``multiprocessing/`` package in the repository would
+    be imported in place of the standard library's. While the pool starts and
+    runs, this sets ``PYTHONSAFEPATH``, which keeps that folder off
+    ``sys.path``. Where it does not (``-E``), this process also works from
+    another folder (see :func:`_working_folder_outside_repo`); workers take
+    the folder from this process, and every path they are given is absolute.
+    Both are put back afterwards. Fork workers start no interpreter, so
+    nothing changes for them.
+
+    Yields False when no other folder could be used, so the caller can parse
+    with threads instead.
+    """
+    if start_method == "fork":
+        yield True
+        return
+    with _POOL_START_LOCK:
+        previous_safe_path = os.environ.get("PYTHONSAFEPATH")
+        os.environ["PYTHONSAFEPATH"] = "1"
+        try:
+            if _new_interpreters_read_safe_path():
+                yield True
+            else:
+                with _working_folder_outside_repo() as moved:
+                    yield moved
+        finally:
+            if previous_safe_path is None:
+                os.environ.pop("PYTHONSAFEPATH", None)
+            else:
+                os.environ["PYTHONSAFEPATH"] = previous_safe_path
+
+
+@contextlib.contextmanager
+def _parse_executor(max_workers: int) -> Iterator[concurrent.futures.Executor]:
+    """Yield the parallel-parse executor selected by [_select_executor_kind]."""
     if _select_executor_kind() == "thread":
-        return concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-    return concurrent.futures.ProcessPoolExecutor(max_workers=max_workers)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as threads:
+            yield threads
+        return
+    context = multiprocessing.get_context()
+    with _pool_workers_start_outside_repo(context.get_start_method()) as ready:
+        if not ready:
+            logger.warning(
+                "Parsing with threads: there is no folder outside the repository "
+                "to start worker processes in.",
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as threads:
+                yield threads
+            return
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=max_workers, mp_context=context,
+        ) as processes:
+            yield processes
+
+
+def start_resource_tracker_outside_repo() -> None:
+    """Start multiprocessing's resource tracker so that it cannot import the repository's modules.
+
+    On POSIX, under the spawn and forkserver start methods, the first lock or
+    semaphore this process makes starts that helper as ``python -c ...`` in the
+    working folder. tqdm makes one for each progress bar, as when a
+    sentence-transformers model loads. Later locks reuse a running tracker, so
+    starting it here first, through :func:`_pool_workers_start_outside_repo`,
+    covers them. Does nothing on Windows and under fork, which start no tracker.
+    """
+    if os.name != "posix":
+        return
+    start_method = (
+        multiprocessing.get_start_method(allow_none=True)
+        or multiprocessing.get_all_start_methods()[0]
+    )
+    if start_method == "fork":
+        return
+    from multiprocessing import resource_tracker
+
+    with _pool_workers_start_outside_repo(start_method) as ready:
+        if not ready:
+            return
+        try:
+            resource_tracker.ensure_running()
+        except OSError as exc:
+            logger.warning("Could not start the multiprocessing resource tracker: %s", exc)
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +341,10 @@ logger = logging.getLogger(__name__)
 VERIFIED_FILE_COUNT_KEY = "verified_file_count"
 CPP_IDENTITY_VERSION = "1"
 _CPP_IDENTITY_METADATA_KEY = "cpp_identity_version"
-CSHARP_IDENTITY_VERSION = "5"  # Namespace/call context, static and generic-arity evidence.
+# Namespace/call context, static and generic-arity evidence (5); attribute-marked
+# tests such as xUnit [Fact] and MSTest [TestMethod] (#1226), and new T() calls
+# (#1227) (6); ``?.`` calls and ``///`` summaries read by tree-sitter-c-sharp 0.25 (7).
+CSHARP_IDENTITY_VERSION = "7"
 _CSHARP_IDENTITY_METADATA_KEY = "csharp_identity_version"
 _CSHARP_PENDING_METADATA_KEY = "csharp_identity_pending_files"
 # Nested class members take the full scope chain (#934). A graph built before
@@ -171,6 +357,13 @@ _NESTED_SCOPE_PENDING_KEY = "nested_scope_identity_pending_files"
 # Python, C++ and Julia keep their own nested spellings; Ruby already took the
 # chain (#1087) and C# has its own gate above.
 _NESTED_SCOPE_UNCHANGED_LANGUAGES = ("python", "cpp", "julia", "ruby", "csharp")
+# Java records are classes (#1247). A graph built before holds a record's
+# members under the file or the outer class, and the same reasoning applies:
+# files that may declare a record reparse once, retried through the
+# nested-scope pending list.
+JAVA_RECORD_IDENTITY_VERSION = "1"
+_JAVA_RECORD_METADATA_KEY = "java_record_identity_version"
+_JAVA_RECORD_WORD_RE = re.compile(rb"\brecord\b")
 _CPP_IDENTITY_PENDING_KEY = "cpp_identity_pending"
 _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
 
@@ -205,6 +398,27 @@ def _nested_scope_files(store: GraphStore, repo_root: Path) -> set[str]:
         for row in rows
         if Path(row[0]).is_relative_to(repo_root)
     }
+
+
+def _java_record_files(store: GraphStore, repo_root: Path) -> set[str]:
+    """Java files that may declare a record, which graphs before #1247 did not index.
+
+    The stored rows cannot tell: a record with no methods left none. Any file
+    holding the word ``record`` reparses once; a false match only costs a parse.
+    """
+    files: set[str] = set()
+    for (file_path,) in store._conn.execute(
+        "SELECT DISTINCT file_path FROM nodes WHERE language = 'java'",
+    ):
+        path = Path(file_path)
+        if not path.is_relative_to(repo_root):
+            continue
+        try:
+            if _JAVA_RECORD_WORD_RE.search(path.read_bytes()):
+                files.add(path.relative_to(repo_root).as_posix())
+        except OSError:
+            continue  # Gone or unreadable: stale reconciliation handles it.
+    return files
 
 
 def _load_dependents_pending(store: GraphStore) -> set[str]:
@@ -348,6 +562,16 @@ def _run_scoped_resolver(store: GraphStore, repo_root: Path) -> Optional[dict]:
     except Exception as exc:  # noqa: BLE001 - best-effort post-pass
         logger.warning("Scoped call resolver failed: %s", exc)
         return None
+
+
+def _run_helm_resolver(store: GraphStore) -> None:
+    """Recompute dependencies on chart defaults from indexed YAML files."""
+    from .helm import resolve_helm_values
+
+    try:
+        resolve_helm_values(store)
+    except sqlite3.OperationalError as exc:
+        logger.warning("Helm values resolution failed: %s", exc)
 
 
 def _enrichment_skip_reason(enrich: Optional[bool]) -> Optional[str]:
@@ -828,7 +1052,7 @@ def _load_ignore_patterns(repo_root: Path) -> list[str]:
         if pattern != "**/vendor/**" or vendor_dependencies
     ]
     keep: list[str] = []
-    ignore_file = repo_root / ".code-review-graphignore"
+    ignore_file = repo_root / IGNORE_FILE_NAME
     if ignore_file.exists():
         for line in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
             line = line.strip()
@@ -1043,26 +1267,24 @@ def _git_branch_info(repo_root: Path) -> tuple[str, str]:
     branch = ""
     sha = ""
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        result = run_git(
+            ["rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode == 0:
             branch = result.stdout.strip()
     except (subprocess.TimeoutExpired, FileNotFoundError, UnicodeDecodeError):
         pass
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+        result = run_git(
+            ["rev-parse", "HEAD"],
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode == 0:
             sha = result.stdout.strip()
@@ -1166,12 +1388,11 @@ def _commit_object_exists(repo_root: Path, ref: str) -> bool:
     if not ref or ref.startswith("-") or not _SAFE_GIT_REF.fullmatch(ref):
         return False
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        result = run_git(
+            ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -1252,15 +1473,14 @@ def resolve_review_base(
         return base
 
     try:
-        symbolic = subprocess.run(
-            ["git", "rev-parse", "--symbolic-full-name", "--verify", base],
+        symbolic = run_git(
+            ["rev-parse", "--symbolic-full-name", "--verify", base],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         symbolic_ref = symbolic.stdout.strip()
         if symbolic.returncode != 0 or not symbolic_ref.startswith(
@@ -1268,15 +1488,14 @@ def resolve_review_base(
         ):
             return base
 
-        result = subprocess.run(
-            ["git", "merge-base", base, "HEAD"],
+        result = run_git(
+            ["merge-base", base, "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         resolved = result.stdout.strip()
         if result.returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{40,64}", resolved):
@@ -1378,12 +1597,11 @@ def get_changed_files(
     try:
         # --name-status (not --name-only): renames/copies must report BOTH
         # paths, or the old path never reaches the purge loop (issue #684).
-        result = subprocess.run(
-            ["git", "diff", "--relative", "--name-status", "-z", base, "--", "."],
+        result = run_git(
+            ["diff", "--relative", "--name-status", "-z", base, "--", "."],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode != 0:
             if strict:
@@ -1587,9 +1805,8 @@ def get_staged_and_unstaged(
             repo_root, timeout=timeout, require_vcs=require_vcs,
         )
     try:
-        result = subprocess.run(
+        result = run_git(
             [
-                "git",
                 "status",
                 "--porcelain=v1",
                 "-z",
@@ -1600,7 +1817,6 @@ def get_staged_and_unstaged(
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode != 0:
             logger.warning("git status failed while discovering working-tree files")
@@ -1658,12 +1874,11 @@ def _git_is_shallow(repo_root: Path, timeout: float) -> bool:
     as "not shallow", the same answer as before this check existed.
     """
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--is-shallow-repository"],
+        result = run_git(
+            ["rev-parse", "--is-shallow-repository"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise _vcs_unavailable("git", exc, timeout=timeout) from exc
@@ -1677,12 +1892,11 @@ def _git_commit_known(repo_root: Path, ref: str, timeout: float) -> bool | None:
     the folder is not a repository at all. Only the first is an answer.
     """
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        result = run_git(
+            ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise _vcs_unavailable("git", exc, timeout=timeout) from exc
@@ -1696,8 +1910,8 @@ def _git_commit_known(repo_root: Path, ref: str, timeout: float) -> bool | None:
 def _empty_tree(repo_root: Path, timeout: float) -> str:
     """Return the id of the empty tree in this repository's hash format."""
     try:
-        result = subprocess.run(
-            ["git", "hash-object", "-t", "tree", "--stdin"],
+        result = run_git(
+            ["hash-object", "-t", "tree", "--stdin"],
             capture_output=True,
             input=b"",
             cwd=str(repo_root),
@@ -1881,12 +2095,11 @@ def files_hold_commits(
         return False
     repo_root = _canonical_repo_root(repo_root)
     try:
-        result = subprocess.run(
-            ["git", "diff", "--relative", "--name-status", "-z", built_at, "HEAD", "--", "."],
+        result = run_git(
+            ["diff", "--relative", "--name-status", "-z", built_at, "HEAD", "--", "."],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired):
         logger.debug("git diff failed while checking graph freshness", exc_info=True)
@@ -1911,7 +2124,7 @@ def files_hold_commits(
             if current != stored_hash:
                 return False
             continue
-        if not full_path.exists():
+        if not os.path.lexists(full_path):
             continue
         if parser is None:
             parser = _get_code_parser_cls()(repo_root)
@@ -1949,18 +2162,17 @@ def get_all_tracked_files(
     # inventory because that spelling does not exist on disk. With -z the
     # paths arrive raw and NUL-separated, and a newline in a path is no
     # longer a record separator either.
-    cmd = ["git", "ls-files", "-z"]
+    cmd = ["ls-files", "-z"]
     if recurse_submodules:
         cmd.append("--recurse-submodules")
 
     try:
-        result = subprocess.run(
+        result = run_git(
             cmd,
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         return [f for f in result.stdout.split("\0") if f]
     except (FileNotFoundError, subprocess.TimeoutExpired, UnicodeDecodeError):
@@ -2028,12 +2240,11 @@ def _get_untracked_files(
     if timeout is None:
         timeout = _GIT_TIMEOUT
     try:
-        result = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        result = run_git(
+            ["ls-files", "--others", "--exclude-standard", "-z"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode != 0:
             logger.warning("git ls-files failed while discovering untracked files")
@@ -2130,17 +2341,27 @@ def _inventory_candidates(
     else:
         candidates = tracked
     if not candidates:
-        # Fallback: walk directory. ``rglob`` never descends into a symlinked
-        # folder; the link itself is kept so it can be followed when asked.
-        # No VCS tracks anything here, so the files ``install`` wrote are
-        # left out just as Git's untracked ones are.
+        # Fallback: walk the directory. ``os.walk`` (default
+        # ``followlinks=False``) never descends into symlinked folders; keep
+        # symlinked directories in ``candidates`` so followed-folder
+        # discovery can still find them. No VCS tracks
+        # anything here, so the files ``install`` wrote are left out just as
+        # Git's untracked ones are.
         installed = install_manifest_paths(repo_root)
-        candidates = [
-            str(p.relative_to(repo_root))
-            for p in repo_root.rglob("*")
-            if (p.is_file() or p.is_symlink())
-            and p.relative_to(repo_root).as_posix() not in installed
-        ]
+        candidates = []
+        for dirpath, dirnames, filenames in os.walk(repo_root):
+            dir_path = Path(dirpath)
+            for name in dirnames:
+                entry = dir_path / name
+                if entry.is_symlink():
+                    rel = entry.relative_to(repo_root)
+                    if rel.as_posix() not in installed:
+                        candidates.append(str(rel))
+            for name in filenames:
+                entry = dir_path / name
+                rel = entry.relative_to(repo_root)
+                if rel.as_posix() not in installed:
+                    candidates.append(str(rel))
     return candidates
 
 
@@ -2149,8 +2370,14 @@ def _keep_candidate(
     rel_path: str,
     ignore_patterns: list[str],
     parser: CodeParser,
+    no_parser: Counter[str] | None = None,
 ) -> bool:
-    """Return whether one inventory path is a file the graph should hold."""
+    """Return whether one inventory path is a file the graph should hold.
+
+    *no_parser*, when given, counts the source-like files left out only
+    because no parser reads them, by extension, for the build summary. The
+    check is the one made here anyway, so counting reads nothing more.
+    """
     if _should_ignore(rel_path, ignore_patterns):
         return False
     # Skip paths that would exceed OS filename limits (macOS: 255 bytes
@@ -2167,11 +2394,27 @@ def _keep_candidate(
     if len(str(full_path)) > 1000 or any(len(p.encode()) > 255 for p in full_path.parts):
         logger.debug("Skipping overlong path: %s", rel_path[:120])
         return False
-    if not full_path.is_file():
-        return False
-    if full_path.is_symlink():
+    try:
+        if full_path.is_symlink():
+            # Probe the target with ``os.stat`` so Python 3.14 (where
+            # ``Path.is_file()`` returns False instead of raising
+            # ``PermissionError``) logs the same warning as 3.11-3.13, while
+            # readable and dangling links stay quiet.
+            try:
+                os.stat(full_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Skipping inaccessible path %s: %s", rel_path, exc)
+            return False
+        if not full_path.is_file():
+            return False
+    except OSError as exc:
+        logger.warning("Skipping inaccessible path %s: %s", rel_path, exc)
         return False
     if parser.detect_language(full_path) is None:
+        if no_parser is not None:
+            count_no_parser(no_parser, full_path.suffix)
         return False
     if _is_binary(full_path):
         return False
@@ -2441,17 +2684,20 @@ def _collect_files(
     repo_root: Path,
     recurse_submodules: bool | None = None,
     follow_symlinks: bool | None = None,
+    no_parser: Counter[str] | None = None,
 ) -> tuple[list[str], list[str], dict[str, str]]:
     """Return ``(files, followed, outside)``: the inventory, the part of it
     that is there only because a symlinked folder was followed, and the
-    followed folders outside the repository (real path to in-repo path)."""
+    followed folders outside the repository (real path to in-repo path).
+
+    *no_parser* is as for :func:`_keep_candidate`, over the inventory."""
     ignore_patterns = _load_ignore_patterns(repo_root)
     parser = _get_code_parser_cls()(repo_root)
     candidates = _inventory_candidates(repo_root, recurse_submodules)
     files = [
         rel_path
         for rel_path in candidates
-        if _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
+        if _keep_candidate(repo_root, rel_path, ignore_patterns, parser, no_parser)
     ]
     if not follow_symlinks_enabled(follow_symlinks):
         return files, [], {}
@@ -2949,30 +3195,129 @@ def find_dependents(
     return DependentList(list(all_dependents))
 
 
+class _ParsedFile(tuple):
+    """``(rel_path, nodes, edges, error_or_none, file_hash)`` from a worker.
+
+    A plain 5-tuple to every caller that unpacks it, which also carries
+    ``seconds`` (the CPU time spent reading, hashing and parsing the file, by
+    ``build_summary.parse_clock``) and ``size`` (its bytes) for the build
+    summary. A tuple subclass rather than two more fields, so the shape
+    callers and tests unpack stays the same; it pickles with its attributes,
+    so a process pool returns them too.
+    """
+
+    seconds: float = 0.0
+    size: int = 0
+
+
+def _parsed_file(
+    item: tuple[str, list, list, str | None, str], seconds: float, size: int,
+) -> _ParsedFile:
+    parsed = _ParsedFile(item)
+    parsed.seconds = seconds
+    parsed.size = size
+    return parsed
+
+
 def _parse_single_file(
     args: tuple[str, str],
 ) -> tuple[str, list, list, str | None, str]:
     """Parse one file in a process- or thread-pool worker.
 
-    Returns ``(rel_path, nodes, edges, error_or_none, file_hash)``.
+    Returns ``(rel_path, nodes, edges, error_or_none, file_hash)``, as a
+    :class:`_ParsedFile` that also says how long the file took and its size.
     Must be a module-level function so ``ProcessPoolExecutor`` can
     serialise it across processes.
     """
     rel_path, repo_root_str = args
     abs_path = Path(repo_root_str) / rel_path
+    started = parse_clock()
+    size = 0
     try:
-        raw = abs_path.read_bytes()
-        fhash = hashlib.sha256(raw).hexdigest()
         parser = getattr(_PARSE_WORKER_STATE, "parser", None)
         parser_repo_root = getattr(_PARSE_WORKER_STATE, "repo_root", None)
         if parser is None or parser_repo_root != repo_root_str:
             parser = _get_code_parser_cls()(Path(repo_root_str))
             _PARSE_WORKER_STATE.parser = parser
             _PARSE_WORKER_STATE.repo_root = repo_root_str
+            # Making the worker's parser (a first import, in a new process)
+            # is not this file's cost, so its time starts here.
+            started = parse_clock()
+        raw = abs_path.read_bytes()
+        size = len(raw)
+        fhash = hashlib.sha256(raw).hexdigest()
         nodes, edges = parser.parse_bytes(abs_path, raw)
-        return (rel_path, nodes, edges, None, fhash)
+        return _parsed_file(
+            (rel_path, nodes, edges, None, fhash), parse_clock() - started, size,
+        )
     except Exception as e:
-        return (rel_path, [], [], str(e), "")
+        return _parsed_file(
+            (rel_path, [], [], str(e), ""), parse_clock() - started, size,
+        )
+
+
+# Most files one parse task carries. In a process pool every task costs a
+# pickle round trip, so one task per file made builds about half again slower;
+# 20 is the chunk size ``executor.map`` used before parsing was bounded.
+_PARSE_CHUNK_SIZE = 20
+
+
+def _parse_file_chunk(
+    args_chunk: list[tuple[str, str]],
+) -> list[tuple[str, list, list, str | None, str]]:
+    """Parse a chunk of files in one pool task, in order.
+
+    Module-level so ``ProcessPoolExecutor`` can pickle it.
+    """
+    return [_parse_single_file(args) for args in args_chunk]
+
+
+def _bounded_parse_results(
+    executor: Any,
+    args_list: list[tuple[str, str]],
+    max_outstanding: int,
+    chunk_size: int = _PARSE_CHUNK_SIZE,
+) -> Generator[tuple[str, list, list, str | None, str], None, None]:
+    """Yield parsed files in input order, holding few results at once.
+
+    ``executor.map`` sent every file to the pool at once, so on a large
+    repository finished results piled up while the single SQLite writer
+    stored them (#1232). Files now go to the pool in chunks of up to
+    ``chunk_size``, with at most ``max_outstanding`` chunks queued or running,
+    so at most ``max_outstanding + 1`` chunks of results are held. A small
+    batch gets smaller chunks, so every slot still has work. Closing the
+    generator cancels the chunks that have not started.
+    """
+    if max_outstanding < 1:
+        raise ValueError("max_outstanding must be at least 1")
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be at least 1")
+
+    size = max(1, min(chunk_size, len(args_list) // max_outstanding))
+    args_iter = iter(args_list)
+    pending: deque[concurrent.futures.Future] = deque()
+
+    def submit_next() -> bool:
+        chunk = list(islice(args_iter, size))
+        if not chunk:
+            return False
+        pending.append(executor.submit(_parse_file_chunk, chunk))
+        return True
+
+    try:
+        for _ in range(max_outstanding):
+            if not submit_next():
+                break
+
+        while pending:
+            chunk_results = pending.popleft().result()
+            # Refill first, so the workers parse while this chunk is stored.
+            submit_next()
+            yield from chunk_results
+            del chunk_results
+    finally:
+        for future in pending:
+            future.cancel()
 
 
 def _canonical_repo_root(repo_root: Path) -> Path:
@@ -3008,8 +3353,9 @@ def full_build(
     """
     repo_root = _canonical_repo_root(repo_root)
     parser = _get_code_parser_cls()(repo_root)
+    no_parser: Counter[str] = Counter()
     files, followed, followed_dirs = _collect_files(
-        repo_root, recurse_submodules, follow_symlinks,
+        repo_root, recurse_submodules, follow_symlinks, no_parser=no_parser,
     )
     stale_files = _reconcile_stale_files(repo_root, store, files)
     # Recorded before parsing: a record ahead of the graph is harmless, one
@@ -3025,6 +3371,7 @@ def full_build(
     errors = []
     cpp_errors: set[str] = set()
     file_count = len(files)
+    profile = ParseProfile()
 
     use_serial = os.environ.get("CRG_SERIAL_PARSE", "") == "1"
 
@@ -3033,10 +3380,17 @@ def full_build(
         for i, rel_path in enumerate(files, 1):
             full_path = repo_root / rel_path
             parsed: tuple[list, list, str] | None = None
+            started = parse_clock()
+            parse_seconds: float | None = None
+            size = 0
             try:
                 source = full_path.read_bytes()
+                size = len(source)
                 fhash = hashlib.sha256(source).hexdigest()
                 nodes, edges = parser.parse_bytes(full_path, source)
+                # Stop the clock here, as a pool worker does: relinking runs
+                # after the worker returns, so it is not the file's parse time.
+                parse_seconds = parse_clock() - started
                 _relink_edges(edges, repo_root, followed_dirs)
                 parsed = (nodes, edges, fhash)
             except (OSError, PermissionError) as e:
@@ -3048,6 +3402,9 @@ def full_build(
                 errors.append({"file": rel_path, "error": str(e)})
                 if parser.detect_language(full_path) == "cpp":
                     cpp_errors.add(str(rel_path))
+            if parse_seconds is None:
+                parse_seconds = parse_clock() - started
+            profile.record(rel_path, parse_seconds, size)
             if parsed is not None:
                 # Deliberately outside the handlers above. A file this loop
                 # could not *parse* is reported and keeps no rows; a file it
@@ -3070,29 +3427,33 @@ def full_build(
         # CRG_PARSE_EXECUTOR env.
         _prewarm_parser_probes(parser, files)
         args_list = [(rel_path, str(repo_root)) for rel_path in files]
-        with _make_executor(_MAX_PARSE_WORKERS) as executor:
-            for i, (rel_path, nodes, edges, error, fhash) in enumerate(
-                executor.map(_parse_single_file, args_list, chunksize=20),
-                1,
-            ):
-                if error:
-                    logger.warning("Error parsing %s: %s", rel_path, error)
-                    errors.append({"file": rel_path, "error": error})
-                    if parser.detect_language(repo_root / rel_path) == "cpp":
-                        cpp_errors.add(str(rel_path))
-                    continue
-                full_path = repo_root / rel_path
-                _relink_edges(edges, repo_root, followed_dirs)
-                store.store_file_nodes_edges(
-                    str(full_path),
-                    nodes,
-                    edges,
-                    fhash,
-                )
-                total_nodes += len(nodes)
-                total_edges += len(edges)
-                if i % 200 == 0 or i == file_count:
-                    logger.info("Progress: %d/%d files parsed", i, file_count)
+        with _parse_executor(_MAX_PARSE_WORKERS) as executor:
+            with closing(_bounded_parse_results(
+                executor,
+                args_list,
+                max_outstanding=2 * _MAX_PARSE_WORKERS,
+            )) as results:
+                for i, item in enumerate(results, 1):
+                    rel_path, nodes, edges, error, fhash = item
+                    profile.record_result(item)
+                    if error:
+                        logger.warning("Error parsing %s: %s", rel_path, error)
+                        errors.append({"file": rel_path, "error": error})
+                        if parser.detect_language(repo_root / rel_path) == "cpp":
+                            cpp_errors.add(str(rel_path))
+                        continue
+                    full_path = repo_root / rel_path
+                    _relink_edges(edges, repo_root, followed_dirs)
+                    store.store_file_nodes_edges(
+                        str(full_path),
+                        nodes,
+                        edges,
+                        fhash,
+                    )
+                    total_nodes += len(nodes)
+                    total_edges += len(edges)
+                    if i % 200 == 0 or i == file_count:
+                        logger.info("Progress: %d/%d files parsed", i, file_count)
 
     store.set_metadata("last_updated", time.strftime("%Y-%m-%dT%H:%M:%S"))
     store.set_metadata("last_build_type", "full")
@@ -3104,6 +3465,7 @@ def full_build(
     # A failed file holds no rows, so nothing of the old nested scope remains.
     store.set_metadata(_NESTED_SCOPE_METADATA_KEY, NESTED_SCOPE_IDENTITY_VERSION)
     store.set_metadata(_NESTED_SCOPE_PENDING_KEY, "[]")
+    store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
     # Record the attempted C# format and retry only failed files. Holding the
     # entire version gate open for one bad file repeats a full build (#944).
     store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
@@ -3119,6 +3481,7 @@ def full_build(
     spring_event_stats = _run_spring_event_resolver(store)
     temporal_stats = _run_temporal_resolver(store)
     hcl_stats = _run_hcl_resolver(store)
+    _run_helm_resolver(store)
     scoped_stats = _run_scoped_resolver(store, repo_root)
     jedi_stats = _run_jedi_enrichment(store, repo_root, enrich=enrich)
     _relink_stored_edges(store, repo_root, followed_dirs)
@@ -3134,6 +3497,13 @@ def full_build(
     _store_vcs_metadata(repo_root, store)
     store.commit()
 
+    build_summary = summarize(
+        scope="repo",
+        with_parser=len(files),
+        no_parser=no_parser,
+        profile=profile,
+        small=small_graph_size(store),
+    )
     return {
         "files_parsed": len(files),
         "stale_files_removed": len(stale_files),
@@ -3149,6 +3519,7 @@ def full_build(
         "hcl_resolution": hcl_stats,
         "scoped_resolution": scoped_stats,
         "jedi_enrichment": jedi_stats,
+        **({"build_summary": build_summary} if build_summary else {}),
     }
 
 
@@ -3236,6 +3607,10 @@ def incremental_update(
             "event_resolution": rebuilt["event_resolution"],
             "temporal_resolution": rebuilt["temporal_resolution"],
             "hcl_resolution": rebuilt["hcl_resolution"],
+            **(
+                {"build_summary": rebuilt["build_summary"]}
+                if rebuilt.get("build_summary") else {}
+            ),
         }
 
     # Determine changed files
@@ -3268,6 +3643,15 @@ def incremental_update(
             # Nothing holds the old spelling, so there is nothing to migrate.
             store.set_metadata(_NESTED_SCOPE_METADATA_KEY, NESTED_SCOPE_IDENTITY_VERSION)
             nested_upgrade = False
+    java_record_upgrade = (
+        store.get_metadata(_JAVA_RECORD_METADATA_KEY) != JAVA_RECORD_IDENTITY_VERSION
+    )
+    if java_record_upgrade:
+        java_record_files = _java_record_files(store, repo_root)
+        pending_nested |= java_record_files
+        if not java_record_files:
+            store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
+            java_record_upgrade = False
     content_mismatches: list[str] = []
     current_hashes: dict[str, str] = {}
     known_text: set[str] | None = None
@@ -3334,6 +3718,8 @@ def incremental_update(
     if followed_gone:
         stale_files = sorted(set(stale_files) | set(followed_gone))
 
+    # A failed importer still needs a retry even if the diff is now empty.
+    dependents_pending = _load_dependents_pending(store)
     # Authoritative empty syncs (``base`` equals the last-stored HEAD) must
     # still fall through to the freshness write below — otherwise an empty
     # commit leaves the graph looking stale (#952 / PR #673 review).
@@ -3341,6 +3727,7 @@ def incremental_update(
         not changed_files
         and not stale_files
         and not identity_pending
+        and not dependents_pending
         and not authoritative_git_sync
     ):
         return {
@@ -3357,7 +3744,6 @@ def incremental_update(
         }
 
     # Find dependent files (files that import from changed files)
-    dependents_pending = _load_dependents_pending(store)
     dependent_files: set[str] = set(dependents_pending)
     for rel_path in changed_files:
         full_path = normalize_file_path(repo_root / rel_path)
@@ -3400,6 +3786,11 @@ def incremental_update(
     to_parse: list[str] = []
     # Importers re-parsed with unchanged bytes, and the hash that was checked.
     edges_only: dict[str, str] = {}
+    # For the build summary: of the files this update was asked about, how
+    # many have a parser, and which source-like ones have none.
+    asked_about = set(changed_files)
+    changed_with_parser = 0
+    changed_no_parser: Counter[str] = Counter()
     for rel_path in all_files:
         if _should_ignore(rel_path, ignore_patterns):
             if rel_path in remaining_identity:
@@ -3431,7 +3822,11 @@ def incremental_update(
                 missing_paths.add(normalize_file_path(abs_path))
             continue
         if parser.detect_language(abs_path) is None:
+            if rel_path in asked_about:
+                count_no_parser(changed_no_parser, abs_path.suffix)
             continue
+        if rel_path in asked_about:
+            changed_with_parser += 1
         # Quick hash check to skip unchanged files
         normalized_path = normalize_file_path(rel_path)
         fhash = current_hashes.get(normalized_path)
@@ -3512,12 +3907,16 @@ def incremental_update(
 
     use_serial = os.environ.get("CRG_SERIAL_PARSE", "") == "1"
     parsed_files = 0
+    profile = ParseProfile()
 
     if use_serial or len(to_parse) < 8:
         for rel_path in to_parse:
             abs_path = repo_root / rel_path
+            started = parse_clock()
+            size = 0
             try:
                 source = abs_path.read_bytes()
+                size = len(source)
                 fhash = hashlib.sha256(source).hexdigest()
                 nodes, edges = parser.parse_bytes(abs_path, source)
             except (OSError, PermissionError) as e:
@@ -3526,7 +3925,9 @@ def incremental_update(
             except Exception as e:
                 logger.warning("Error parsing %s: %s", rel_path, e)
                 errors.append({"file": rel_path, "error": str(e)})
+                profile.record(rel_path, parse_clock() - started, size)
                 continue
+            profile.record(rel_path, parse_clock() - started, size)
             # Parse succeeded: note this file's flows, then replace its nodes.
             # Same reasoning as the serial loop in full_build: a failed write
             # is not a failed parse. Letting it propagate stops the update
@@ -3541,21 +3942,24 @@ def incremental_update(
         # See full-build comment above for executor kind rationale.
         _prewarm_parser_probes(parser, to_parse)
         args_list = [(rel_path, str(repo_root)) for rel_path in to_parse]
-        with _make_executor(_MAX_PARSE_WORKERS) as executor:
-            for rel_path, nodes, edges, error, fhash in executor.map(
-                _parse_single_file,
+        with _parse_executor(_MAX_PARSE_WORKERS) as executor:
+            with closing(_bounded_parse_results(
+                executor,
                 args_list,
-                chunksize=20,
-            ):
-                if error:
-                    logger.warning("Error parsing %s: %s", rel_path, error)
-                    errors.append({"file": rel_path, "error": error})
-                    continue
-                store_parsed(rel_path, nodes, edges, fhash)
-                remaining_identity.discard(rel_path)
-                parsed_files += 1
-                total_nodes += len(nodes)
-                total_edges += len(edges)
+                max_outstanding=2 * _MAX_PARSE_WORKERS,
+            )) as results:
+                for item in results:
+                    rel_path, nodes, edges, error, fhash = item
+                    profile.record_result(item)
+                    if error:
+                        logger.warning("Error parsing %s: %s", rel_path, error)
+                        errors.append({"file": rel_path, "error": error})
+                        continue
+                    store_parsed(rel_path, nodes, edges, fhash)
+                    remaining_identity.discard(rel_path)
+                    parsed_files += 1
+                    total_nodes += len(nodes)
+                    total_edges += len(edges)
 
     failed_dependents = dependent_files & {error["file"] for error in errors}
     if failed_dependents != dependents_pending:
@@ -3596,6 +4000,8 @@ def incremental_update(
         store.set_metadata(
             _NESTED_SCOPE_PENDING_KEY, json.dumps(sorted(pending_nested & failed)),
         )
+    if java_record_upgrade:
+        store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
     if csharp_upgrade or pending_csharp or any(p.endswith(".cs") for p in all_files):
         store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
         store.set_metadata(_CSHARP_PENDING_METADATA_KEY, json.dumps(sorted(
@@ -3638,6 +4044,10 @@ def incremental_update(
         rp.endswith((".tf", ".hcl")) for rp in all_files
     )
     hcl_stats = _run_hcl_resolver(store) if hcl_changed else None
+    if has_graph_changes and any(
+        path.lower().endswith((".yaml", ".yml")) for path in candidate_paths
+    ):
+        _run_helm_resolver(store)
     # Project-only edits can rebind C# calls without reparsing a source file,
     # so a project file runs the resolver even when no source was stored.
     scoped_changed = any(
@@ -3682,6 +4092,15 @@ def incremental_update(
     if hasattr(store, "_invalidate_cache"):
         store._invalidate_cache()
 
+    # The small-repository note only when this update parsed something, so a
+    # hook that finds nothing to do stays quiet.
+    build_summary = summarize(
+        scope="changed",
+        with_parser=changed_with_parser,
+        no_parser=changed_no_parser,
+        profile=profile,
+        small=small_graph_size(store) if parsed_files else None,
+    )
     return {
         "files_updated": files_updated,
         "total_nodes": total_nodes,
@@ -3703,6 +4122,7 @@ def incremental_update(
         "scoped_resolution": scoped_stats,
         "jedi_enrichment": jedi_stats,
         **({"identity_rebuild": True} if csharp_upgrade else {}),
+        **({"build_summary": build_summary} if build_summary else {}),
     }
 
 
